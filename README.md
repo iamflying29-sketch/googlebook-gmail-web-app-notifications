@@ -61,6 +61,15 @@ it to run in the background, and turned off automatic permission revocation for 
 push wakes Gmail Go even if its window has been closed, and it syncs the email and posts a notification. Gmail Go and
 the Gmail web app live side by side without conflict.
 
+Each account has to stay signed up for those pushes, and on GooglebookOS Gmail Go cannot renew that sign-up by
+itself. It is meant to renew it every time its window opens, but first it tries to clean up an old system component
+(`content://subscribedfeeds/feeds`) that GooglebookOS does not have, and that failure skips the renewal for every
+account. In December 2026 one of my accounts lost its sign-up this way, and for days its mail only arrived with
+Gmail Go's slow scheduled check, hours late and in batches. Gmail Go does renew every account when one of its
+notification categories is switched off or on, so Notification Keeper now sends exactly that signal once a day and
+after updates, and it alerts me if mail keeps arriving late anyway. The details are in the Keeper's README, under
+Push renewal and Health watch.
+
 ### 2. Notification Keeper shows its own copy
 
 Notification Keeper is a notification listener. For every email notification that Gmail Go posts, it posts its own
@@ -140,6 +149,16 @@ profile aside. On the Googlebook the ghost cannot open a sign-in window, so ther
 is not set up, and you sign the account in on Linux and copy its profile over (see
 [step 9](#step-9-move-the-ghost-onto-the-googlebook)).
 
+Google can end a saved sign-in, and in December 2026 it ended all three of mine. The ghost then gets Google's sign-in
+page instead of the Inbox. It recognizes that page at once, stops the command there instead of waiting 20 seconds for
+an Inbox that never comes, and records the account in `signed_out.json` in its folder. A command saved in the
+`cmd/` folder for that account is retried only every 30 minutes instead of every minute, so it still goes through if
+the account is signed in again within the day. While an account is on that list, the ghost also opens its Inbox
+once every 30 minutes by itself, and takes the account off the list as soon as the Inbox loads. The Gmail Ghost app
+reads the list at every check and shows "Gmail Ghost needs signing in again" with the account's address for as long
+as the account is on it. How
+to sign in again is in [Troubleshooting](#troubleshooting).
+
 ### 5. The ghost runs on GooglebookOS itself
 
 At first the ghost ran in the Linux Terminal, and that was not reliable. The Linux Terminal stops its Linux system
@@ -171,7 +190,7 @@ Everything that runs as the adb shell user ends when the Googlebook restarts, so
 connects to the Googlebook's own Wireless debugging, finding the current port by itself. After every restart, and
 every 15 minutes, it runs `ghost.sh ensure`. When the ghost's files inside the app are newer than the ones on the
 Googlebook, it installs them and restarts the ghost. It shows a notification if the ghost has not been running for 30
-minutes.
+minutes, and another one when Google has signed the ghost out of an account.
 
 ### Proof
 
@@ -386,9 +405,11 @@ cd ~/googlebook-gmail-web-app-notifications
 ```
 
 A Chromium window opens on the Googlebook screen with the address already filled in. Enter your password and finish
-2-Step Verification. The window closes by itself as soon as the Gmail Inbox has loaded, and the sign-in is saved in
-`profiles/<your Gmail address>/`. If you do not finish within 15 minutes, the window closes and you can run the command
-again. A sign-in window can also open by itself when you turn on a Gmail account's mail category in Gmail Go, because
+2-Step Verification. The window is meant to close by itself as soon as the Gmail Inbox has loaded, and the sign-in is
+saved in `profiles/<your Gmail address>/`. When I signed in again in December 2026, the window did not notice the
+Inbox and stayed open. If that happens to you, close the window once your Inbox shows; the sign-in is already saved,
+and the command reports a timeout after 15 minutes, which you can stop with Ctrl+C. If you do not finish within 15
+minutes, the window closes and you can run the command again. A sign-in window can also open by itself when you turn on a Gmail account's mail category in Gmail Go, because
 the Keeper then asks the daemon to set that account up.
 
 ### Step 8. Check that everything works
@@ -612,8 +633,9 @@ the full Gmail app; for this setup, keep auto-updates off for Gmail Go.
   runtime (for example after a Playwright update in `venv/`) needs `googlebook/build-runtime.sh` and then
   `googlebook/install-on-googlebook.sh <GOOGLEBOOK_IP>:<PORT>`. Restarting the Googlebook needs nothing: the Gmail
   Ghost app starts the ghost again by itself once Wireless debugging is up.
-- **Expired sign-ins:** Google can end a saved session. `./ghostctl doctor` reports an account that is signed out;
-  sign in again with `./ghostctl enable <account>`.
+- **Expired sign-ins:** Google can end a saved session. On the Googlebook, the Gmail Ghost app then shows "Gmail
+  Ghost needs signing in again". For the Linux copy, `./ghostctl doctor` reports an account that is signed out. How
+  to sign in again is in [Troubleshooting](#troubleshooting).
 - **Gmail web redesigns:** both the helper and the daemon rely on Gmail's web page layout and labels. A big redesign
   can break them until the selectors are updated. The daemon's selectors are all in `ghostd.py`; the helper's are in
   Notification Keeper's `WebGmailHelper.java`.
@@ -670,7 +692,8 @@ See the Notification Keeper README for anything else it set up.
 and allowed to post notifications. Check Gmail Go's version and permission with the two `dumpsys` commands in
 [step 3](#step-3-install-and-set-up-gmail-go). If a Play update installed a newer Gmail Go, follow the Gmail Go item
 under [Updating](#updating-and-what-happens-after-app-or-googlebookos-updates). Also make sure that account's mail
-category in Gmail Go is not switched off.
+category in Gmail Go is not switched off, and that Gmail Go's window is not showing that account's inbox: while any
+folder of an account is on screen, Gmail Go posts nothing for that account.
 
 **Every email alerts twice, or Gmail Go's own notification stays.** The settings guard cannot silence Gmail Go's
 categories without the companion device link. Notification Keeper's window then says that it is not linked as a
@@ -678,8 +701,15 @@ companion app. Run `bin/notif-restore apply`, which creates the link.
 
 **Notifications seem to arrive minutes late.** Measure before you blame the chain: from Gmail Go's notification to
 the Keeper's pop-up took well under a second in my tests, also with the Gmail web app open and with several emails at
-once. When I saw delays, the sending side was the cause (the sending app held the emails in its outbox). While the
-Googlebook is in deep sleep with the lid closed, Wi-Fi can drop, and pushes then arrive when it wakes up.
+once. When I saw delays, there were three causes. The sending app held the emails in its outbox. Google held Gmail
+Go's push back for one to three minutes; Gmail Go's pushes are sent at normal priority, and nothing on the Googlebook
+can make Google send them sooner. And while the Googlebook is in deep sleep with the lid closed, Wi-Fi can drop, and
+pushes then arrive when it wakes up.
+
+**Notifications for one account arrive hours late or in batches.** That account's push sign-up has lapsed, as
+described in [section 1](#1-gmail-go-as-the-push-engine). Notification Keeper renews it every day and after late
+mail; to renew it right away, run the renewal by hand as described in the Keeper's README, or switch that account's
+notifications off and back on in Gmail Go's settings, which sends Gmail Go the same signal.
 
 **Tapping, Reply or Delete only opens the Inbox.** The Gmail helper is off (step 6), or it could not finish within 45
 seconds and left the notification in place. Check that the Gmail web app is signed in to that account, that Gmail's
@@ -697,10 +727,27 @@ debugging is not reachable, turn Wireless debugging on. If the ghost still runs 
   within the first 5 pages.
 - `account not set up (no profile)`: sign in with `./ghostctl enable <account>`. Accounts that are not Gmail
   accounts are not supported.
+- `signed out: Google asks to sign in to <account> again`: Google ended the ghost's saved sign-in for that account.
+  See the next item.
 - No line at all: the daemon is not running or not connected. Run `./ghostctl doctor`, check that `ghost.env` holds
   the current Wireless debugging address, and see the Wireless debugging item under
   [Updating](#updating-and-what-happens-after-app-or-googlebookos-updates).
 - `error: ...`: the browser failed. The daemon closes it and starts a fresh one for the next command, so try again.
+
+**The ghost was signed out of an account ("Gmail Ghost needs signing in again").** Sign the account in again in the
+Linux Terminal with `./ghostctl enable <account>`. For an account that is already on the Googlebook, the install
+script leaves the old profile alone, so stop the ghost and move the old profile aside first (it is renamed, not
+deleted), then copy the new one over:
+
+```bash
+adb shell 'cd /data/local/tmp/gmailghost && sh ghost.sh stop && mv "profiles/<account>" "profiles/.<account>.signedout"'
+googlebook/install-on-googlebook.sh <GOOGLEBOOK_IP>:<PORT>
+```
+
+The install script copies the new profile, without its lock files and caches, and starts the ghost again. A Mark as
+read that was saved in the `cmd/` folder for that account within the last day then goes through by itself. About a
+minute after the ghost starts, it checks the account, takes it off the signed-out list, and the notification
+disappears at the Gmail Ghost app's next check, within about a quarter of an hour.
 
 **The log says `prewarm skipped for <account>: not signed in`.** When a new email pops up, the Keeper asks the
 daemon to warm up that account's browser. If the account has no saved sign-in in `profiles/`, the daemon skips the
@@ -751,6 +798,10 @@ settings back). It asks you to type YES before it clears anything. You do not ne
   turning an account off in Gmail Go only move the profile aside; delete it yourself to remove it, and sign the
   session out in your Google Account if you want it ended on Google's side. After step 9, a copy of each profile
   also lives in `/data/local/tmp/gmailghost/profiles/` on the Googlebook, a folder only adb's shell user can read.
+  When you sign an account in again, the old profile that you move aside stays there until you delete it yourself.
+- **The signed-out list** (`signed_out.json` in the ghost's folder) holds only the addresses of accounts that Google
+  signed out and the time it was noticed. While an account is on it, the ghost opens that account's Inbox once every
+  30 minutes to see whether it works again; nothing is checked while the list is empty.
 - **The ghost on the Googlebook** asks its DNS questions to the servers in `/sdcard/.ggdns`: your network's DNS
   servers first, then Google's (8.8.8.8) or Cloudflare's (1.1.1.1). So its lookups do not use Android's Private DNS
   setting. The Gmail Ghost app's own key can run adb shell commands on the Googlebook; the app uses it only to start,
@@ -771,13 +822,14 @@ settings back). It asks you to type YES before it clears anything. You do not ne
 
 ## Limitations and known issues
 
-- **Mark as read gives no failure feedback.** The notification disappears as soon as you press the button, whether
-  or not the daemon succeeds. Check `./ghostctl logs` if in doubt.
+- **Mark as read gives little failure feedback.** The notification disappears as soon as you press the button, whether
+  or not the daemon succeeds. If the reason is that Google signed the ghost out, the Gmail Ghost app tells you within
+  15 minutes; for any other failure, check the ghost's log.
 - **The Gmail Ghost app needs Wireless debugging on** to start the ghost after the Googlebook restarts. While the
   ghost runs, it reads the Googlebook's log directly, so the Wireless debugging port does not matter to it.
-- **A new account is signed in on Linux.** The Googlebook has no screen for a Linux browser window, so sign a new
-  account in with `./ghostctl enable <account>` in the Linux Terminal and run `googlebook/install-on-googlebook.sh`
-  again to copy its profile over.
+- **A new account, or an account Google signed out, is signed in on Linux.** The Googlebook has no screen for a
+  Linux browser window, so sign the account in with `./ghostctl enable <account>` in the Linux Terminal and copy its
+  profile over as described in [Troubleshooting](#troubleshooting).
 - **The Linux Terminal copy** (steps 5 to 8, if you stop before step 9) needs the Linux Terminal running, Wireless
   debugging on, and the current address in `ghost.env` or a helper's address file.
 - **Non-Gmail accounts are not handled.** Gmail Go can show notifications for other accounts, but the ghost browser

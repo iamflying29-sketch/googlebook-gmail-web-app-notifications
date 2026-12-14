@@ -26,7 +26,39 @@ object Status {
     const val LAST_TEXT = "lastText"
     private const val DOWN_SINCE = "downSince"
 
+    private const val SIGNED_OUT_CHANNEL = "signed-out"
+    private const val SIGNED_OUT_NOTE_ID = 2
+
+    /**
+     * One notification while Google has signed the ghost out of an account, because Mark as read
+     * cannot work for that account until it is signed in again. It goes away by itself once the ghost
+     * has opened that account's Inbox again. Only a check that reached the ghost changes it.
+     */
+    private fun signedOutAlert(c: Context, r: Ghost.Result) {
+        if (!r.reachable) return
+        val nm = c.getSystemService(NotificationManager::class.java)
+        if (r.signedOut.isEmpty()) {
+            nm.cancel(SIGNED_OUT_NOTE_ID)
+            return
+        }
+        val who = r.signedOut.joinToString(", ")
+        nm.createNotificationChannel(NotificationChannel(SIGNED_OUT_CHANNEL, "Signed out of an account",
+            NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val text = "Google ended the Gmail Ghost's saved sign-in for $who, so Mark as read cannot work for " +
+            (if (r.signedOut.size == 1) "it" else "them") + " until it is signed in again."
+        nm.notify(SIGNED_OUT_NOTE_ID, Notification.Builder(c, SIGNED_OUT_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("Gmail Ghost needs signing in again: $who")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
+            .build())
+    }
+
     fun record(c: Context, r: Ghost.Result) {
+        signedOutAlert(c, r)
         val now = System.currentTimeMillis()
         val p = Prefs.get(c)
         val e = p.edit().putLong(LAST_CHECK, now).putString(LAST_TEXT, r.text)

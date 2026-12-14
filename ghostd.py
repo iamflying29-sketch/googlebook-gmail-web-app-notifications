@@ -39,6 +39,11 @@ PROCESSED = os.path.join(ROOT, "bridge", "processed")
 DONE = os.path.join(ROOT, "bridge", "done")
 PROFILES = os.path.join(ROOT, "profiles")
 LOG = os.path.join(ROOT, "logs", "ghostd.log")
+# Accounts whose saved Google sign-in has ended (Google shows its sign-in page instead of Gmail), with
+# the time it was first seen. The Gmail Ghost app reads this file and tells you which account needs
+# signing in again. Rewritten whole (a new file moved over the old one); nothing is ever deleted.
+SIGNED_OUT_FILE = os.path.join(ROOT, "signed_out.json")
+SIGNED_OUT_RETRY_EVERY = 1800  # seconds between retries of a saved command while its account is signed out
 
 POLL_SECONDS = 1.0
 IDLE_CLOSE_SECONDS = 180     # close a warm browser after this many idle seconds
@@ -297,10 +302,81 @@ def ensure_inbox_fresh(page):
         page.wait_for_timeout(400)
 
 
+class SignedOut(Exception):
+    """Google showed its sign-in page instead of Gmail: the saved sign-in for this account has ended."""
+
+
+def on_signin_page(page):
+    try:
+        return page.url.startswith("https://accounts.google.com/")
+    except Exception:
+        return False
+
+
+def signed_out_accounts():
+    try:
+        with open(SIGNED_OUT_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_signed_out(account, signed_out):
+    """Records (or clears) that an account's saved sign-in has ended. Only writes when it changes."""
+    data = signed_out_accounts()
+    if signed_out == (account in data):
+        return
+    if signed_out:
+        data[account] = int(time.time())
+        log("SIGNED OUT: Google asks to sign in to " + account + " again; Mark as read cannot work for it until then")
+    else:
+        data.pop(account, None)
+        log("signed in again: " + account)
+    tmp = SIGNED_OUT_FILE + ".new"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, SIGNED_OUT_FILE)  # move the new file over the old one in one step
+    except OSError as e:
+        log("could not record the sign-in state: " + repr(e)[:120])
+
+
+SIGNED_OUT_RECHECK_EVERY = 1800  # seconds between checks of an account that is on the signed-out list
+_last_recheck = {}
+
+
+def recheck_signed_out(browsers):
+    """For each account on the signed-out list, at most every 30 minutes: open its Inbox once. If Gmail opens
+    (someone signed it in again), the account leaves the list, so the Gmail Ghost app's notification clears
+    even when no Mark as read is pressed for it. Nothing is checked while the list is empty."""
+    for account in list(signed_out_accounts()):
+        now = time.time()
+        if now - _last_recheck.get(account, 0) < SIGNED_OUT_RECHECK_EVERY:
+            continue
+        _last_recheck[account] = now
+        try:
+            page = browsers.get(account)
+            page.goto(INBOX_URL, timeout=NAV_TIMEOUT_MS, wait_until="domcontentloaded")
+            if on_signin_page(page):
+                log("recheck: " + account + " is still signed out")
+            else:
+                page.wait_for_selector("tr.zA", state="attached", timeout=NAV_TIMEOUT_MS)
+                set_signed_out(account, False)
+        except RuntimeError:
+            pass  # no profile any more: the list entry stays until the account is set up again
+        except (PWTimeout, Exception) as e:
+            log("recheck of " + account + " failed: " + repr(e)[:120])
+        finally:
+            browsers.drop(account)  # a check only; never keep a browser warm for it
+
+
 def mark_read(page, account, address, subject, when_ms, deadline):
     """Find the exact unread email in the Inbox (sender address + subject) and click Mark as read."""
     if "mail.google.com" not in page.url:
         page.goto(INBOX_URL, timeout=NAV_TIMEOUT_MS, wait_until="domcontentloaded")
+    if on_signin_page(page):
+        raise SignedOut(account)  # at once, instead of waiting 20 s for an Inbox that never comes
     ensure_inbox_fresh(page)
     row = None
     for _ in range(MAX_PAGES):
@@ -394,10 +470,18 @@ def process(browsers, cmd):
         return account_disable(browsers, account)
     if op != "markread":
         return {"ok": False, "detail": "unknown op: " + str(op)}
+    page = None
     try:
         page = browsers.get(account)
-        return mark_read(page, account, cmd.get("address"), cmd.get("subject"), cmd.get("when", 0), deadline)
+        result = mark_read(page, account, cmd.get("address"), cmd.get("subject"), cmd.get("when", 0), deadline)
+        set_signed_out(account, False)  # Gmail's Inbox opened, so the sign-in is good
+        return result
     except (PWTimeout, Exception) as e:
+        # Google's sign-in page, seen at once (SignedOut) or found after the Inbox never came (timeout).
+        if isinstance(e, SignedOut) or (page is not None and on_signin_page(page)):
+            set_signed_out(account, True)
+            browsers.drop(account)
+            return {"ok": False, "detail": "signed out: Google asks to sign in to %s again" % account}
         log("op failed, relaunching browser: " + repr(e)[:160])
         browsers.drop(account)  # a hung/broken browser is thrown away, not reused
         return {"ok": False, "detail": "error: " + repr(e)[:160]}
@@ -462,6 +546,10 @@ def handle_file_cmd(browsers, seen, last_try, name, cmd):
     if "not set up" in detail or "not signed in" in detail or "no profile" in detail:
         log("giving up on " + name + ": account not set up")
         return True                            # non-retryable, do not loop on it
+    if detail.startswith("signed out"):
+        # Kept, so it still goes through once the account is signed in again (within the day), but tried
+        # only every half hour instead of every minute: each try starts a browser for nothing.
+        last_try[cid] = now + SIGNED_OUT_RETRY_EVERY - FILE_RETRY_EVERY
     if cmd.get("ts") and now - cmd["ts"] / 1000.0 > FILE_GIVE_UP_AFTER:
         log("giving up on " + name + ": older than a day and still failing")
         return True
@@ -732,6 +820,7 @@ def run_device(browsers):
                     if now - last_drain >= DEVICE_DRAIN_EVERY:
                         drain_cmd_device(browsers, seen, last_try)
                         last_drain = time.time()
+                        recheck_signed_out(browsers)
                     if proc.poll() is not None:
                         break
                     if hb_pending:

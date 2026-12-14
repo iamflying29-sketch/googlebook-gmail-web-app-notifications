@@ -16,7 +16,16 @@ object Ghost {
     private val FILES = listOf("ghost.sh", "env.sh", "node-wrap.sh", "ghostd.py")
     private val lock = Any()
 
-    class Result(val reachable: Boolean, val running: Boolean, val stoppedByUser: Boolean, val text: String)
+    /** signedOut: the accounts whose saved Google sign-in has ended (the ghost saw Google's sign-in page). */
+    class Result(val reachable: Boolean, val running: Boolean, val stoppedByUser: Boolean, val text: String,
+                 val signedOut: List<String> = emptyList())
+
+    /** The ghost records signed-out accounts in signed_out.json: {"account": first seen (epoch seconds)}. */
+    private fun parseSignedOut(json: String): List<String> = try {
+        if (json.isBlank()) emptyList() else org.json.JSONObject(json).keys().asSequence().toList().sorted()
+    } catch (e: org.json.JSONException) {
+        emptyList()
+    }
 
     /** Installs changed files (restarting the ghost then) and makes sure the ghost is running. */
     fun check(ctx: Context): Result = synchronized(lock) {
@@ -33,8 +42,11 @@ object Ghost {
             val said = it.exec("sh $DIR/ghost.sh $action 2>&1").trim()
             val status = it.exec("sh $DIR/ghost.sh status 2>&1").trim()
             val first = status.lineSequence().firstOrNull() ?: ""
+            val signedOut = parseSignedOut(it.exec("cat $DIR/signed_out.json 2>/dev/null"))
             Result(true, first == "running", status.contains("stopped by you"),
-                (if (changed) "Installed newer ghost files. " else "") + "Ghost said: $said\n$status")
+                (if (changed) "Installed newer ghost files. " else "") + "Ghost said: $said\n$status" +
+                    (if (signedOut.isEmpty()) "" else "\nSigned out by Google: " + signedOut.joinToString(", ")),
+                signedOut)
         }
     }
 
