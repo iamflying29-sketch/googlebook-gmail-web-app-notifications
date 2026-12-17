@@ -192,6 +192,13 @@ every 15 minutes, it runs `ghost.sh ensure`. When the ghost's files inside the a
 Googlebook, it installs them and restarts the ghost. It shows a notification if the ghost has not been running for 30
 minutes, and another one when Google has signed the ghost out of an account.
 
+At the same check, the app makes sure Notification Keeper still holds Gmail's unread-count permission
+(`com.google.android.gm.permission.READ_CONTENT_PROVIDER`), which the Keeper's read detection uses. Android keeps that
+grant through updates, but it is lost if Gmail is reinstalled. When the Keeper asks for it and does not hold it, the
+app grants it again with `pm grant` and tells the Keeper to clear its "needs attention" alert. I tested this by taking
+the permission away on purpose: the app gave it back at its next check, and the Keeper's alert cleared in the same
+second.
+
 ### Proof
 
 Every part was proven on October 12, 2026, including notifications with Gmail Go closed, Mark as read on more
@@ -603,6 +610,10 @@ the full Gmail app; for this setup, keep auto-updates off for Gmail Go.
   adb install -r --user <USER_ID> ~/googlebook-notification-keeper/NotificationKeeper.apk
   ```
 
+- **Gmail:** if the Play Store says it can't install a Gmail update, an older Notification Keeper is the cause: from
+  October 18 to December 16, 2026 the Keeper declared Gmail's unread-count permission itself, and Android refuses a
+  Gmail update that declares the same permission. Install the current Keeper first, then update Gmail. The details are
+  in the Keeper's Troubleshooting.
 - **Gmail Go:** keep it at the 2021 build. If a Play update ever replaces it, Notification Keeper posts "Gmail
   notifications stopped working". Android does not let you install an older version over a newer one, so uninstall
   the newer one (`adb shell pm uninstall --user <USER_ID> com.google.android.gm.lite`; your mail stays on Google's
