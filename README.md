@@ -738,7 +738,9 @@ mail; to renew it right away, run the renewal by hand as described in the Keeper
 notifications off and back on in Gmail Go's settings, which sends Gmail Go the same signal.
 
 **Tapping, Reply or Delete only opens the Inbox.** The Gmail helper is off (step 6), or it could not finish within 45
-seconds and left the notification in place. Check that the Gmail web app is signed in to that account, that Gmail's
+seconds and left the notification in place. The helper first shows the Inbox's first page and, for an email that
+arrived less than a minute ago, keeps refreshing for up to 20 seconds, so a tap right after the notification still
+finds the email. Check that the Gmail web app is signed in to that account, that Gmail's
 display language is English, that the email is in the Inbox (not archived or filtered elsewhere), and that no other
 window covers Gmail while the helper works.
 
