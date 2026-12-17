@@ -18,7 +18,7 @@ object Ghost {
 
     /** signedOut: the accounts whose saved Google sign-in has ended (the ghost saw Google's sign-in page). */
     class Result(val reachable: Boolean, val running: Boolean, val stoppedByUser: Boolean, val text: String,
-                 val signedOut: List<String> = emptyList())
+                 val signedOut: List<String> = emptyList(), val markreadFailures: Int = 0, val markreadLast: String = "")
 
     /** The ghost records signed-out accounts in signed_out.json: {"account": first seen (epoch seconds)}. */
     private fun parseSignedOut(json: String): List<String> = try {
@@ -43,42 +43,73 @@ object Ghost {
             val status = it.exec("sh $DIR/ghost.sh status 2>&1").trim()
             val first = status.lineSequence().firstOrNull() ?: ""
             val signedOut = parseSignedOut(it.exec("cat $DIR/signed_out.json 2>/dev/null"))
-            val keeper = ensureKeeperCountsPermission(it)
+            val keeper = ensureKeeperAccess(it)
+            val (mrFailures, mrLast) = parseMarkreadHealth(it.exec("cat $DIR/markread_health.json 2>/dev/null"))
             Result(true, first == "running", status.contains("stopped by you"),
                 (if (changed) "Installed newer ghost files. " else "") + "Ghost said: $said\n$status" +
                     (if (signedOut.isEmpty()) "" else "\nSigned out by Google: " + signedOut.joinToString(", ")) +
-                    (if (keeper.isEmpty()) "" else "\n$keeper"),
-                signedOut)
+                    (if (keeper.isEmpty()) "" else "\n$keeper") +
+                    (if (mrFailures == 0) "" else "\nMark as read failed $mrFailures time(s) in a row: $mrLast"),
+                signedOut, mrFailures, mrLast)
         }
     }
 
     private const val KEEPER = "local.notifkeeper"
     private const val COUNTS_PERMISSION = "com.google.android.gm.permission.READ_CONTENT_PROVIDER"
+    private const val LISTENER = "local.notifkeeper/local.notifkeeper.KeeperListener"
 
     /**
-     * Notification Keeper needs Gmail's unread-count permission to clear a notification for an email
-     * that was read elsewhere. Gmail and Gmail Go declare it as a runtime permission; Android keeps the
-     * grant across updates, but it is lost if Gmail is reinstalled or the permission changes hands. At
-     * every check, if the Keeper asks for it and does not hold it, grant it again (the Keeper must never
-     * declare it itself, which blocked every Gmail update until 2026-12-17). Returns what it did, or "".
+     * Notification Keeper needs four things that a GooglebookOS update or a reinstall can take away: notification
+     * access (its listener), the permission to post notifications, the settings permission that lets its Gmail
+     * helper turn itself back on, and Gmail's unread-count permission (to clear a notification for an email read
+     * elsewhere). At every check, whatever the Keeper asks for and does not hold is given back with the same adb
+     * commands its setup uses, and the Keeper is told to run its self-check. The Keeper must never declare the
+     * unread-count permission itself, which blocked every Gmail update until 2026-12-17. Returns what it did, or "".
      */
-    private fun ensureKeeperCountsPermission(adb: AdbClient): String {
-        // Every line of the Keeper's package report that names the permission. It is listed under
-        // "requested permissions" whenever the Keeper asks for it, and under runtime permissions with
-        // "granted=true" only while it holds it (a revoked one has no "granted=" line at all). grep reads
-        // the whole short report, so the package service always finishes writing it.
-        val report = adb.exec("dumpsys package $KEEPER 2>/dev/null | grep '$COUNTS_PERMISSION'").trim()
-        if (report.isEmpty() || report.contains("granted=true")) return "" // not installed, not asked for, or fine
+    private fun ensureKeeperAccess(adb: AdbClient): String {
         val user = android.os.Process.myUid() / 100000
-        val said = adb.exec("pm grant --user $user $KEEPER $COUNTS_PERMISSION 2>&1").trim()
-        val now = adb.exec("dumpsys package $KEEPER 2>/dev/null | grep '$COUNTS_PERMISSION'").trim()
-        return if (now.contains("granted=true")) {
-            // Let the Keeper clear its "needs attention" alert at once instead of at its next check.
-            adb.exec("am broadcast --user $user -n $KEEPER/.DebugReceiver --ez healthcheck true >/dev/null 2>&1")
-            "Gave Notification Keeper back Gmail's unread-count permission."
-        } else {
-            "Could not give Notification Keeper Gmail's unread-count permission" + (if (said.isEmpty()) "." else ": $said")
+        // grep reads the whole (short) report, so the package service always finishes writing it. A revoked
+        // runtime permission has no "granted=" line at all, only its line under "requested permissions".
+        fun report() = adb.exec("dumpsys package $KEEPER 2>/dev/null | grep -E 'Package \\[$KEEPER\\]|" +
+            "POST_NOTIFICATIONS|WRITE_SECURE_SETTINGS|$COUNTS_PERMISSION'")
+        fun listenerOn() = adb.exec("settings --user $user get secure enabled_notification_listeners").contains(LISTENER)
+        val before = report()
+        if (!before.contains("Package [$KEEPER]")) return "" // not installed
+        val missing = mutableListOf<String>()
+        if (!listenerOn()) {
+            missing += "notification access"
+            adb.exec("cmd notification allow_listener $LISTENER $user 2>&1")
         }
+        for ((perm, label) in listOf("android.permission.POST_NOTIFICATIONS" to "permission to post notifications",
+                "android.permission.WRITE_SECURE_SETTINGS" to "settings permission",
+                COUNTS_PERMISSION to "Gmail's unread-count permission")) {
+            if (before.contains(perm) && !before.contains("$perm: granted=true")) {
+                missing += label
+                adb.exec("pm grant --user $user $KEEPER $perm 2>&1")
+            }
+        }
+        if (missing.isEmpty()) return ""
+        val after = report()
+        val stillMissing = missing.filter { label ->
+            when (label) {
+                "notification access" -> !listenerOn()
+                "permission to post notifications" -> !after.contains("android.permission.POST_NOTIFICATIONS: granted=true")
+                "settings permission" -> !after.contains("android.permission.WRITE_SECURE_SETTINGS: granted=true")
+                else -> !after.contains("$COUNTS_PERMISSION: granted=true")
+            }
+        }
+        // Let the Keeper clear its "needs attention" alert at once instead of at its next check.
+        adb.exec("am broadcast --user $user -n $KEEPER/.DebugReceiver --ez healthcheck true >/dev/null 2>&1")
+        val fixed = missing - stillMissing.toSet()
+        return (if (fixed.isEmpty()) "" else "Gave Notification Keeper back: " + fixed.joinToString(", ") + ".") +
+            (if (stillMissing.isEmpty()) "" else " Could not give it back: " + stillMissing.joinToString(", ") + ".")
+    }
+
+    /** The ghost counts Mark as read failures in a row in markread_health.json: {"failures": n, "last": "..."}. */
+    private fun parseMarkreadHealth(json: String): Pair<Int, String> = try {
+        if (json.isBlank()) 0 to "" else org.json.JSONObject(json).let { it.optInt("failures", 0) to it.optString("last", "") }
+    } catch (e: org.json.JSONException) {
+        0 to ""
     }
 
     /** Copies every bundled file whose fingerprint differs from the device's copy. True if any changed. */

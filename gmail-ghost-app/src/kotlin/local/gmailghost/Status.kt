@@ -57,8 +57,37 @@ object Status {
             .build())
     }
 
+    private const val FAILING_CHANNEL = "markread-failing"
+    private const val FAILING_NOTE_ID = 3
+
+    /**
+     * One notification while Mark as read keeps failing for a reason other than a sign-out (2 failures in a row),
+     * for example after Google changed Gmail's web page. It clears itself after the next success.
+     */
+    private fun failingAlert(c: Context, r: Ghost.Result) {
+        if (!r.reachable) return
+        val nm = c.getSystemService(NotificationManager::class.java)
+        if (r.markreadFailures < 2) {
+            nm.cancel(FAILING_NOTE_ID)
+            return
+        }
+        nm.createNotificationChannel(NotificationChannel(FAILING_CHANNEL, "Mark as read failing",
+            NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val text = "Mark as read failed ${r.markreadFailures} times in a row. Last reason: ${r.markreadLast}"
+        nm.notify(FAILING_NOTE_ID, Notification.Builder(c, FAILING_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("Gmail Ghost: Mark as read is failing")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
+            .build())
+    }
+
     fun record(c: Context, r: Ghost.Result) {
         signedOutAlert(c, r)
+        failingAlert(c, r)
         val now = System.currentTimeMillis()
         val p = Prefs.get(c)
         val e = p.edit().putLong(LAST_CHECK, now).putString(LAST_TEXT, r.text)

@@ -133,7 +133,14 @@ The Mark as read button works like this:
 3. It uses a warm headless Chromium that is signed in to that account (one browser profile per account), opens the
    Inbox and presses Gmail's own Refresh.
 4. It finds the unread row whose sender address matches, whose subject matches exactly (again ignoring "Re:" and
-   "Fwd:"), and whose listed time is within 2.5 minutes of the notification. It checks up to 5 pages.
+   "Fwd:"), and whose listed time is within 2.5 minutes of the notification. It checks up to 5 pages. If the Inbox
+   was already open from an earlier command and the email is not there, it loads the Inbox page again and looks once
+   more, because in this hidden browser Gmail's Refresh button does not bring in mail that arrived after the page
+   was loaded. I found that in December 2026: 44 refreshes over 4 minutes never showed a new email, and before this
+   change a Mark as read for such an email ended as "no matching unread email". With the change, my test email
+   arriving after the page was loaded was found and marked read 12 seconds after I pressed the button. Before it
+   says an email is not there, it also checks that it can still read Gmail's Inbox rows at all; if Google has
+   changed the page so that no subject or sender can be read, it reports that as a failure instead.
 5. It hovers over the row and clicks Gmail's own Mark as read button on it (or, if that button is not there, selects
    the row and uses Mark as read in the toolbar). Then it refreshes and checks that the row is no longer unread.
 
@@ -192,12 +199,19 @@ every 15 minutes, it runs `ghost.sh ensure`. When the ghost's files inside the a
 Googlebook, it installs them and restarts the ghost. It shows a notification if the ghost has not been running for 30
 minutes, and another one when Google has signed the ghost out of an account.
 
-At the same check, the app makes sure Notification Keeper still holds Gmail's unread-count permission
-(`com.google.android.gm.permission.READ_CONTENT_PROVIDER`), which the Keeper's read detection uses. Android keeps that
-grant through updates, but it is lost if Gmail is reinstalled. When the Keeper asks for it and does not hold it, the
-app grants it again with `pm grant` and tells the Keeper to clear its "needs attention" alert. I tested this by taking
-the permission away on purpose: the app gave it back at its next check, and the Keeper's alert cleared in the same
-second.
+At the same check, the app makes sure Notification Keeper still has everything an update could take away from it:
+its notification access, its permission to post notifications, the settings permission that lets its Gmail helper
+turn itself back on, and Gmail's unread-count permission (`com.google.android.gm.permission.READ_CONTENT_PROVIDER`),
+which the Keeper's read detection uses. Android keeps all of them through updates, but a reinstall or a reset can
+take them away. Whatever the Keeper asks for and does not hold, the app gives back with the same adb commands as the
+setup (`cmd notification allow_listener` and `pm grant`) and tells the Keeper to clear its "needs attention" alert.
+This also means it switches them back on if you turned them off yourself, so to stop the Keeper for good, uninstall
+it. I tested this by taking all four away at once: the app gave all of them back within 3 seconds, and the Keeper
+reconnected and cleared its alert.
+
+The app also shows "Gmail Ghost: Mark as read is failing" when Mark as read failed twice in a row for a reason other
+than a sign-out, with the last reason, for example after Google changed Gmail's web page. The ghost counts those
+failures in `markread_health.json` in its folder, and the notification clears itself after the next success.
 
 ### Proof
 
@@ -534,6 +548,7 @@ Once the ghost runs on the Googlebook (step 9), these show and control it there:
 | `adb shell sh /data/local/tmp/gmailghost/ghost.sh stop` | Stops the ghost. It stays stopped, also after a restart, until `start`. |
 | `adb shell sh /data/local/tmp/gmailghost/ghost.sh start` | Starts it again and clears a stop. |
 | The Gmail Ghost app on the Googlebook | Shows whether the ghost is running, its last result and the app's last check. **Check now** starts the ghost if it is not running, unless you stopped it with `ghost.sh stop`. |
+| `adb shell log -p i -t GmailGhostCmd '{"id":"t1","ts":<now in ms>,"op":"watchinbox","account":"<account>","subject":"<subject>","seconds":240}'` | Test mode for measuring delivery: the ghost loads that Inbox again every 2 to 3 seconds (19 times in 41 seconds in my test), for at most the given seconds (240 at most), and logs when an email with that subject first appears and when Gmail received it. While it runs, Mark as read commands wait. It only reads the Inbox. |
 
 The commands below are for the Linux Terminal copy of the ghost (steps 5 to 8). Run them in the repository folder
 in the Linux Terminal. After step 9, `ghostctl status` and `doctor` report that copy, which is then switched off on
@@ -744,6 +759,8 @@ debugging is not reachable, turn Wireless debugging on. If the ghost still runs 
   the current Wireless debugging address, and see the Wireless debugging item under
   [Updating](#updating-and-what-happens-after-app-or-googlebookos-updates).
 - `error: ...`: the browser failed. The daemon closes it and starts a fresh one for the next command, so try again.
+- `error: LayoutChanged(...)`: Gmail's web page has changed, so the ghost can no longer read its Inbox rows. Mark as
+  read cannot work until the ghost's selectors in `ghostd.py` are updated.
 
 **The ghost was signed out of an account ("Gmail Ghost needs signing in again").** Sign the account in again in the
 Linux Terminal with `./ghostctl enable <account>`. For an account that is already on the Googlebook, the install
@@ -833,9 +850,9 @@ settings back). It asks you to type YES before it clears anything. You do not ne
 
 ## Limitations and known issues
 
-- **Mark as read gives little failure feedback.** The notification disappears as soon as you press the button, whether
-  or not the daemon succeeds. If the reason is that Google signed the ghost out, the Gmail Ghost app tells you within
-  15 minutes; for any other failure, check the ghost's log.
+- **Mark as read gives its feedback later, not at once.** The notification disappears as soon as you press the button,
+  whether or not the daemon succeeds. If Google signed the ghost out, or if Mark as read failed twice in a row, the
+  Gmail Ghost app tells you at its next check, within 15 minutes.
 - **The Gmail Ghost app needs Wireless debugging on** to start the ghost after the Googlebook restarts. While the
   ghost runs, it reads the Googlebook's log directly, so the Wireless debugging port does not matter to it.
 - **A new account, or an account Google signed out, is signed in on Linux.** The Googlebook has no screen for a

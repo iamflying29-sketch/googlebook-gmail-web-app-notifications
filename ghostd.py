@@ -44,6 +44,9 @@ LOG = os.path.join(ROOT, "logs", "ghostd.log")
 # signing in again. Rewritten whole (a new file moved over the old one); nothing is ever deleted.
 SIGNED_OUT_FILE = os.path.join(ROOT, "signed_out.json")
 SIGNED_OUT_RETRY_EVERY = 1800  # seconds between retries of a saved command while its account is signed out
+# Consecutive Mark as read failures that are not sign-outs (for example after Google changed Gmail's web page),
+# with the last reason. The Gmail Ghost app reads it and shows a notification from 2 failures on.
+MARKREAD_HEALTH_FILE = os.path.join(ROOT, "markread_health.json")
 
 POLL_SECONDS = 1.0
 IDLE_CLOSE_SECONDS = 180     # close a warm browser after this many idle seconds
@@ -371,20 +374,96 @@ def recheck_signed_out(browsers):
             browsers.drop(account)  # a check only; never keep a browser warm for it
 
 
-def mark_read(page, account, address, subject, when_ms, deadline):
-    """Find the exact unread email in the Inbox (sender address + subject) and click Mark as read."""
+WATCH_MAX_SECONDS = 240     # the inbox-timing test never runs longer than this
+WATCH_PAUSE_MS = 1000       # pause between Inbox refreshes (each refresh itself takes about 1.1 s)
+
+
+def row_gmail_received_ms(row):
+    """When Gmail received the row's email, from its thread ID (Gmail's IDs carry the millisecond in the bits above
+    bit 20); 0 if the row shows no ID. For a new email that starts a conversation, the thread ID is its message ID."""
+    try:
+        el = row.locator("[data-thread-id]").first
+        if el.count():
+            m = re.search(r"thread-f:(\d+)", el.get_attribute("data-thread-id") or "")
+            if m:
+                return int(m.group(1)) >> 20
+        el = row.locator("[data-legacy-thread-id]").first
+        if el.count():
+            return int(el.get_attribute("data-legacy-thread-id"), 16) >> 20
+    except Exception:
+        pass
+    return 0
+
+
+def watch_inbox(page, account, subject, seconds):
+    """Test mode (op "watchinbox"): load the Inbox again about every 3 seconds and report the exact moment an email
+    with this subject first appears, plus when Gmail received it. It compares the Inbox with
+    Google's push to Gmail Go. While it runs (at most WATCH_MAX_SECONDS), other commands wait."""
+    end = time.time() + max(10, min(int(seconds or 180), WATCH_MAX_SECONDS))
     if "mail.google.com" not in page.url:
         page.goto(INBOX_URL, timeout=NAV_TIMEOUT_MS, wait_until="domcontentloaded")
     if on_signin_page(page):
-        raise SignedOut(account)  # at once, instead of waiting 20 s for an Inbox that never comes
-    ensure_inbox_fresh(page)
-    row = None
+        raise SignedOut(account)
+    want = bare_subject(subject)
+    started = int(time.time() * 1000)
+    checks = 0
+    while time.time() < end:
+        reload_inbox(page, account)  # a real reload; Gmail's Refresh does not show new mail here (see reload_inbox)
+        checks += 1
+        rows = page.locator("tr.zA")
+        for i in range(min(rows.count(), 15)):
+            row = rows.nth(i)
+            if bare_subject(row_subject(row)) == want:
+                return {"ok": True, "detail": "seen in the Inbox", "started_ms": started,
+                        "seen_ms": int(time.time() * 1000), "gmail_received_ms": row_gmail_received_ms(row),
+                        "checks": checks}
+        page.wait_for_timeout(WATCH_PAUSE_MS)
+    return {"ok": True, "detail": "not seen within the time limit", "started_ms": started, "checks": checks}
+
+
+def reload_inbox(page, account):
+    """Load the Inbox page completely again. In this hidden browser, Gmail's own Refresh button does not bring in
+    mail that arrived after the page was loaded (found 2026-12-17: 44 refreshes over 4 minutes never showed a new
+    email), and a navigation that only changes the part after "#" is not a reload either, so reload the page."""
+    page.reload(timeout=NAV_TIMEOUT_MS, wait_until="domcontentloaded")
+    if on_signin_page(page):
+        raise SignedOut(account)
+    if not page.url.endswith("#inbox"):
+        page.goto(INBOX_URL, timeout=NAV_TIMEOUT_MS, wait_until="domcontentloaded")
+    page.wait_for_selector("tr.zA", state="attached", timeout=NAV_TIMEOUT_MS)
+
+
+class LayoutChanged(Exception):
+    """Gmail's web page no longer looks the way the Ghost reads it."""
+
+
+def check_layout(page):
+    """Before saying an email is not there: make sure the Ghost can still read Gmail's Inbox rows at all. If rows
+    are shown but not one of them has a subject and a sender the Ghost can read, Google has changed the page, and
+    "no matching unread email" would be a silent failure, so report it as one instead."""
+    rows = page.locator("tr.zA")
+    n = min(rows.count(), 10)
+    if n == 0:
+        return
+    for i in range(n):
+        try:
+            r = rows.nth(i)
+            if row_subject(r) and r.locator("[email]").count():
+                return
+        except Exception:
+            continue
+    raise LayoutChanged("Gmail's web page has changed: its Inbox rows show no subject or sender the Ghost can read")
+
+
+def search_inbox(page, address, subject, when_ms, deadline):
+    """Look for the unread email on up to MAX_PAGES Inbox pages. Returns (row or None, deadline_hit)."""
+    check_layout(page)
     for _ in range(MAX_PAGES):
         if time.time() > deadline:
-            return {"ok": False, "detail": "deadline hit while searching the Inbox"}
+            return None, True
         row = find_row(page, address, subject, when_ms)
         if row:
-            break
+            return row, False
         try:
             older = page.locator("[aria-label='Older'], [data-tooltip='Older']").first
             if older.count() and older.is_enabled():
@@ -393,6 +472,28 @@ def mark_read(page, account, address, subject, when_ms, deadline):
                 break
         except Exception:
             break  # no more pages / couldn't page: stop (a notification's email is almost always page 1)
+    return None, False
+
+
+def mark_read(page, account, address, subject, when_ms, deadline):
+    """Find the exact unread email in the Inbox (sender address + subject) and click Mark as read."""
+    loaded_before = "mail.google.com" in page.url
+    if not loaded_before:
+        page.goto(INBOX_URL, timeout=NAV_TIMEOUT_MS, wait_until="domcontentloaded")
+    if on_signin_page(page):
+        raise SignedOut(account)  # at once, instead of waiting 20 s for an Inbox that never comes
+    ensure_inbox_fresh(page)
+    row, late = search_inbox(page, address, subject, when_ms, deadline)
+    if late:
+        return {"ok": False, "detail": "deadline hit while searching the Inbox"}
+    if not row and loaded_before and time.time() < deadline - 8:
+        # The Inbox was already loaded from an earlier command, so an email that arrived since then may simply not
+        # be on the page yet (see reload_inbox). Load the Inbox again and look once more before giving up.
+        log("mark read: not found on the already loaded Inbox; loading it again and looking once more")
+        reload_inbox(page, account)
+        row, late = search_inbox(page, address, subject, when_ms, deadline)
+        if late:
+            return {"ok": False, "detail": "deadline hit while searching the Inbox"}
     if not row:
         return {"ok": True, "changed": False, "detail": "no matching unread email (already read?)"}
 
@@ -449,7 +550,43 @@ def account_disable(browsers, account):
         return {"ok": False, "detail": "could not disable: " + repr(e)[:120]}
 
 
+def record_markread_health(result):
+    """Counts Mark as read failures in a row (sign-outs and accounts that are not set up have their own handling)."""
+    detail = str(result.get("detail", ""))
+    try:
+        with open(MARKREAD_HEALTH_FILE) as f:
+            health = json.load(f)
+        if not isinstance(health, dict):
+            health = {}
+    except (OSError, ValueError):
+        health = {}
+    if result.get("ok"):
+        if not health.get("failures"):
+            return
+        health = {"failures": 0}
+        log("mark read works again")
+    elif detail.startswith("signed out") or "not set up" in detail or "not signed in" in detail or "no profile" in detail:
+        return
+    else:
+        health = {"failures": int(health.get("failures", 0)) + 1, "last": detail[:160], "at": int(time.time())}
+        log("mark read failed %d time(s) in a row" % health["failures"])
+    tmp = MARKREAD_HEALTH_FILE + ".new"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(health, f)
+        os.replace(tmp, MARKREAD_HEALTH_FILE)
+    except OSError as e:
+        log("could not record the mark read health: " + repr(e)[:120])
+
+
 def process(browsers, cmd):
+    result = process_op(browsers, cmd)
+    if cmd.get("op", "markread") == "markread":
+        record_markread_health(result)
+    return result
+
+
+def process_op(browsers, cmd):
     account = cmd.get("account")
     op = cmd.get("op", "markread")
     deadline = time.time() + OP_DEADLINE_SECONDS
@@ -464,6 +601,16 @@ def process(browsers, cmd):
             browsers.drop(account)  # a hung/broken browser is thrown away, not reused
             return {"ok": False, "detail": "error: " + repr(e)[:160]}
         return {"ok": True, "detail": "warmed"}
+    if op == "watchinbox":
+        try:
+            return watch_inbox(browsers.get(account), account, cmd.get("subject"), cmd.get("seconds", 180))
+        except SignedOut:
+            set_signed_out(account, True)
+            browsers.drop(account)
+            return {"ok": False, "detail": "signed out: Google asks to sign in to %s again" % account}
+        except (PWTimeout, Exception) as e:
+            browsers.drop(account)
+            return {"ok": False, "detail": "watch failed: " + repr(e)[:160]}
     if op == "account_enable":
         return account_enable(browsers, account)
     if op == "account_disable":
